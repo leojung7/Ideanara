@@ -63,7 +63,7 @@ python app.py
 ```
 
 Then open **http://127.0.0.1:8765** in your browser. The `127.0.0.1` address
-means "this computer only" — nobody else on your network or the internet
+means "this computer only" — other devices cannot connect, and forms carry a per-session token so websites you visit cannot write to it
 can reach it.
 
 ## 4. Stop it

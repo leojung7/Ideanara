@@ -2,7 +2,7 @@
 """Ideanara Alpha 1 — disposable, local-only idea capture.
 Plain PostgreSQL, one login, stdlib HTTP server bound to 127.0.0.1.
 No external network requests. Append-only history."""
-import html, json, os, sys
+import html, json, os, secrets, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, parse_qs
 import psycopg
@@ -10,6 +10,8 @@ from psycopg.rows import dict_row
 
 DSN = os.environ.get("IDEANARA_DSN", "dbname=ideanara user=ideanara host=127.0.0.1 port=5432")
 PORT = int(os.environ.get("IDEANARA_PORT", "8765"))
+CSRF_TOKEN = secrets.token_urlsafe(32)  # per-process; forms must echo it
+ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS ideas(
@@ -144,14 +146,18 @@ small{color:#555}</style><h1>Ideanara</h1>__BODY__"""
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def send_html(self, body):
-        b = PAGE.replace("__BODY__", body).encode(); self.send_response(200)
+        b = PAGE.replace("__BODY__", body).replace("__CSRF__", CSRF_TOKEN).encode(); self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8"); self.end_headers(); self.wfile.write(b)
     def redirect(self, to="/"):
         self.send_response(303); self.send_header("Location", to); self.end_headers()
     def form(self):
         n = int(self.headers.get("Content-Length", 0))
         return {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode()).items()}
+    def host_ok(self):
+        return (self.headers.get("Host", "").rsplit(":", 1)[0].strip("[]").lower() in ALLOWED_HOSTS)
     def do_GET(self):
+        if not self.host_ok():
+            self.send_response(403); self.end_headers(); return
         u = urlparse(self.path); q = parse_qs(u.query).get("q", [""])[0]
         with conn() as c:
             if u.path == "/export.md":
@@ -164,28 +170,30 @@ class H(BaseHTTPRequestHandler):
                 self.end_headers(); self.wfile.write(b); return
             if u.path.startswith("/idea/"):
                 iid = int(u.path.split("/")[2]); cur = current(c, iid)
+                if cur is None:
+                    self.send_html(f"<p>Idea {iid} not found.</p><p><a href='/'>Back</a></p>"); return
                 body = f"<p><a href='/'>← all ideas</a></p><h2>Idea {iid}</h2><p>{html.escape(cur['text'])}</p>"
-                body += f"""<form method=post action=/edit><input type=hidden name=id value={iid}>
+                body += f"""<form method=post action=/edit><input type=hidden name=csrf value='__CSRF__'><input type=hidden name=id value={iid}>
                   <textarea name=text rows=4>{html.escape(cur['text'])}</textarea><br><button>Save new version</button></form>"""
                 body += "<h3>Tags</h3>" + "".join(
-                    f"<form method=post action=/tag/remove style='display:inline'><input type=hidden name=id value={iid}>"
+                    f"<form method=post action=/tag/remove style='display:inline'><input type=hidden name=csrf value='__CSRF__'><input type=hidden name=id value={iid}>"
                     f"<input type=hidden name=name value='{html.escape(t['name'])}'><button>{html.escape(t['name'])} ✕</button></form> "
                     for t in tags_of(c, iid))
-                body += f"""<form method=post action=/tag/add><input type=hidden name=id value={iid}>
+                body += f"""<form method=post action=/tag/add><input type=hidden name=csrf value='__CSRF__'><input type=hidden name=id value={iid}>
                   <input name=name placeholder='new tag'><button>Add tag</button></form>"""
                 body += "<h3>Links</h3>" + "".join(
                     f"<p>#{l['from_idea']} → <a href='/idea/{l['to_idea']}'>#{l['to_idea']}</a> "
-                    f"<form method=post action=/link/remove style='display:inline'><input type=hidden name=id value={iid}>"
+                    f"<form method=post action=/link/remove style='display:inline'><input type=hidden name=csrf value='__CSRF__'><input type=hidden name=id value={iid}>"
                     f"<input type=hidden name=other value={l['to_idea'] if l['from_idea']==iid else l['from_idea']}><button>remove</button></form></p>"
                     for l in links_of(c, iid))
-                body += f"""<form method=post action=/link/add><input type=hidden name=id value={iid}>
+                body += f"""<form method=post action=/link/add><input type=hidden name=csrf value='__CSRF__'><input type=hidden name=id value={iid}>
                   <input name=other type=number placeholder='idea number'><button>Link</button></form>"""
                 body += "<h3>History</h3>" + "".join(
                     f"<div class=idea><small>Version {v['version_no']} · {v['created_at']}</small><p>{html.escape(v['text'])}</p></div>"
                     for v in reversed(versions(c, iid)))
                 body += "<h3>Events</h3>" + "".join(f"<p><small>{e['created_at']}</small> {e['kind']} {html.escape(e['detail'])}</p>" for e in events(c, iid))
                 self.send_html(body); return
-            body = """<form method=post action=/capture><textarea name=text rows=3
+            body = """<form method=post action=/capture><input type=hidden name=csrf value='__CSRF__'><textarea name=text rows=3
               placeholder='Type an idea. Only the text is required.'></textarea><br>
               <button>Save idea</button></form>
               <form method=get><input name=q placeholder='Search text or tag' value='%s'><button>Search</button></form>
@@ -196,7 +204,12 @@ class H(BaseHTTPRequestHandler):
                          f"{html.escape(r['text'][:300])}<br><small>v{r['version_no']} {html.escape(tg)}</small></div>")
             self.send_html(body)
     def do_POST(self):
+        if not self.host_ok():
+            self.send_response(403); self.end_headers(); return
         f = self.form()
+        if not secrets.compare_digest(f.get("csrf", ""), CSRF_TOKEN):
+            self.send_response(403); self.end_headers()
+            self.wfile.write(b"Forbidden: bad or missing CSRF token."); return
         with conn() as c:
             try:
                 if self.path == "/capture": iid = capture(c, f.get("text", "")); self.redirect(f"/idea/{iid}")

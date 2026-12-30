@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+# personal data, exports, backups, credentials — never commit
+*.dump
+*.backup
+*.sql
+ideanara-export.*
+exports/
+backups/
+data/
+.env
+*.env
